@@ -1,0 +1,283 @@
+---
+title: 'Attention Kernel Meta Learning'
+publishedAt: '2026-05-06'
+---
+
+In this post, I'll introduce a relatively unexplored idea of designing an "alternate" attention kernel to speed up the training of a transformer on a specific task. This project was motivated by a lecture on State Space Models (but more specifically, linear attention), so I'll begin with a discussion on Linear Attention / State Space Models to hopefully express my motivations in a convincing manner. 
+
+# Motivation
+
+## State Space Models
+
+One of the most exciting developments in the growing space of efficient language models are State Space Models (SSM). SSMs pose as an efficient alternatives for self-attention layers by essentially replacing the $O(n^2)$ factor during pre-fill and $O(n)$ factor in decoding (where $n$ is the number of tokens) with a fixed constant factor. Excitingly, we are beginning to see usage of state space model architectures within frontier open source models (i.e. Kimi K3 / Kimi Delta Attention)! Understanding this project doesn't require understanding of State Space Models, but it does require some understanding of the pre-cursor of state space models called *Linear Attention*. [Linear attention](https://proceedings.mlr.press/v119/katharopoulos20a.html) · [Kimi Linear](https://arxiv.org/abs/2510.26692)
+
+## Linear Attention
+
+Standard attention computes a score for every query–key pair, then applies softmax across the keys:
+
+$$
+\operatorname{Attention}(Q,K,V)
+=\operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d}}\right)V.
+$$
+
+Here, $Q$, $K$, and $V$ contain one row per token, and $d$ is the query and key dimension. Computing the $QK^\top$ matrix takes $O(n^2d)$ time during pre-fill and takes $O(nd)$ time to update during decoding. If we remove softmax, matrix multiplication can be regrouped:
+
+$$
+\operatorname{LinearAttention}(Q,K,V)
+= \frac{(QK^\top)V}{\sqrt{d}}
+= \frac{Q(K^\top V)}{\sqrt{d}}.
+$$
+
+Computing $K^\top V$ first avoids constructing the $n \times n$ score matrix. If the key and value dimensions are both $d$, it takes $O(nd^2)$ time and produces a fixed-size $d \times d$ matrix. This matrix can also be seen as a sum of outer products of each token's key and value vectors:
+
+$$
+M_t = \sum_{i=1}^{t} k_i v_i^\top, \qquad
+M_t = M_{t-1} + k_t v_t^\top, \qquad
+o_t = \frac{M_t^\top q_t}{\sqrt d}.
+$$
+
+During autoregressive inference, we can cache $M_t$ and update it with each new key–value pair. SSMs work on this idea of holding a fixed "memory" matrix with different ways to update and query it.
+
+
+## Standard Attention > Linear Attention 
+
+In practice, linear attention fails to perform as well as standard attention modules. There are few convincing hypothesis as to why. For one, by simply minimizing the key-query dot-product, the standard attention module can approximate linear attention to some extent (this was pointed out by Dr. Golowich):
+
+*For a single query, standard attention can be formulized as follows*
+
+$$
+o(q) = \frac{\sum_{i=1}^{n} e^{x_i}v_i}{\sum_{i=1}^{n} e^{x_i}},
+\qquad x_i = \frac{q^\top k_i}{\sqrt d}.
+$$
+
+*When the scores are small, the Taylor expansion gives*
+
+$$
+e^{x_i} = 1 + x_i + \frac{x_i^2}{2} + O(x_i^3)
+\approx 1 + x_i.
+$$
+
+## Kernel
+
+Another, more interesting, hypothesis as to why the standard attention outperforms linear attention involves viewing the exponentiation in the attention as a kernel function. A kernel function is a function that takes two vectors, projects the two vectors through a function (this projection is called the feature map), and takes the inner-product between these two projections. 
+
+$$
+K(a,b) = \phi(a)^\top\phi(b)
+$$
+
+Kernel functions are especially useful when we can calculate $K(a, b)$ directly, even when computing the feature map $\phi$ is impractical. This is called the kernel trick. It turns out that attention takes advantage of such kernel. Before softmax normalizes the scores across keys, standard attention uses the following kernel function that, when expanded, utilizes a special kernel function called the RBF kernel. 
+
+$$
+K_{\mathrm{exp}}(q,k) = \exp\!\left(\frac{q^\top k}{\sqrt d}\right)
+= \exp\!\left(\frac{\|q\|^2+\|k\|^2}{2\sqrt d}\right)
+\underbrace{\exp\!\left(-\frac{\|q-k\|^2}{2\sqrt d}\right)}_{K_{\mathrm{RBF}}(q,k)}
+$$
+$$
+K_{\mathrm{RBF}}(q,k) = \phi_{\mathrm{RBF}}(q)^\top\phi_{\mathrm{RBF}}(k)
+$$
+$$
+\phi_{\mathrm{RBF}}(x)
+=
+\exp\!\left(-\frac{\|x\|^2}{2\sqrt d}\right)
+\begin{bmatrix}
+1 \\[2pt]
+\dfrac{x}{d^{1/4}} \\[4pt]
+\dfrac{x^{\otimes 2}}{\sqrt{2!}\,d^{1/2}} \\[4pt]
+\vdots \\[2pt]
+\dfrac{x^{\otimes m}}{\sqrt{m!}\,d^{m/4}} \\[4pt]
+\vdots
+\end{bmatrix}
+$$
+
+You'll notice that RBF kernel's feature map above has infinitely many components: it includes tensor powers of $x$ at every degree (it is known that the RBF kernel cannot be reduced to a finite dimensional feature map). 
+
+Linear attention in the bare-form that I've shown you employs a dot-product kernel. 
+$$
+K_{\mathrm{linear}}(q,k) = q^\top k
+$$
+
+We can change this kernel to compare the queries and keys through a finite feature map $\phi \colon \R^d \rightarrow \R^r$. 
+
+$$
+K_{\mathrm{linear}}(q,k) = \phi(q)^\top\phi(k)
+$$
+
+In order for the linear attention kernel to maintain its efficiency, the feature map $\phi$ must be easily computable / stored as the optimization relies on re-arranging the matrix multiplication and computing $\phi(q)(\phi(k)^\top v)$ instead of $K_{\mathrm{linear}}(q,k)v$. However, this factorizability puts a limit on the score matrices the kernel can express: for any collection of queries and keys, the matrix of pairwise scores has rank at most $r$. The exponential kernel has no such fixed finite rank bound over unrestricted inputs. [Does Representation Matter? Exploring Intermediate
+Layers in Large Language Models](https://arxiv.org/pdf/2412.09563) is an orthogonal paper but it contains relevant information on the rank of a representation and its association with down-stream performance of such representation (aka higher rank = better performance). 
+
+This gives a possible explanation for the expressive gap. The exponential kernel can still be written using separate query and key features, but doing so exactly requires infinitely many of them. In practice, finite feature maps can approximate it over a bounded range or a finite set of inputs, and more features can improve the approximation at the cost of a larger memory. This observation alone does not prove that infinite-dimensional interactions cause better performance, but it gives us a useful way to think about what may be lost when we make attention linear.
+
+# Problem Statement
+
+I hope it's now reasonable to think that the choice of attention kernel can affect a Transformer’s ability to learn rich representations. In this project, I aimed to explore the idea of *learning* an alternate kernel that minimizes the number of training steps until convergence. In other words, are there kernels that induce learning speed-up for a certain task? If so, what does this kernel look like? And, more importantly, how do we go about learning such a kernel?
+
+# Learning a Kernel
+
+A natural first step before coming up with an learning algorithm would be to figure out how to parameterize the kernel (in hopes that we can perform gradient descent over a set of differentiable parameters). There are two primary ways that I thought of to go about this:
+1. Methodology described in prior work ([Implicit Kernel Attention](https://arxiv.org/pdf/2006.06147)) where you define the function as a distribution over vectors (more on this later).
+1. Define kernel function $K_\theta \colon \R^d \times \R^d \rightarrow \R$ such that it's a neural network with parameters $\theta$ (I won't talk about this method yet as I'm still in the experimentation phase but it involves [this evolutionary](https://www.jmlr.org/papers/volume15/wierstra14a/wierstra14a.pdf) algorithm). 
+
+## Representation: Bochner's Theorem / Stationary Kernels
+
+### Preface 
+
+This section will describe how exactly we can parameterize a kernel with a distribution. However, I want to preface this section with the fact that all of the following can be taken as a black box. We don't need to understand how it is exactly that a distribution can be transformed into a kernel; we just need to know that it can. More specifically, all that is need is that a set of vectors (where these vectors are drawn from independently from a distribution) corresponds to a certain kernel. The more samples of these vectors we have, the more faithful the kernel becomes with respect to the distribution. These vectors are formally called frequencies. 
+
+### Stationary Kernels
+
+A stationary kernel depends only on the difference between its inputs, so we can write it as $K(q,k)=\kappa(q-k)$. The RBF kernel is one example. Bochner's theorem tells us that a continuous, normalized stationary kernel can be represented by an expectation over frequencies. For a real-valued kernel, this takes the form
+
+$$
+\kappa(q-k) = \mathbb{E}_{\omega\sim p}\!\left[\cos\!\left(\omega^\top(q-k)\right)\right],
+$$
+
+where $p$ is a distribution over frequency vectors. This gives us a way to parameterize a kernel: change the distribution of $\omega$, and we change the resulting similarity function. [Implicit Kernel Attention](https://arxiv.org/html/2006.06147) uses this idea to learn a distribution of frequencies and approximates the expectation using sampled vectors.
+
+In this project, the policy generates a finite collection of frequencies $W = [\omega_1,\ldots,\omega_R]^\top$. I use their average cosine similarity, square it, and multiply it by the magnitude factor $m(q,k)=\exp\!\left((\|q\|^2+\|k\|^2)/(2\sqrt d)\right)$ from the softmax decomposition above. The resulting attention score is
+
+$$
+K_W(q,k)=\max\!\left\{\epsilon,\;
+ m(q,k)\left[\frac1R\sum_{r=1}^R
+ \cos\!\big(\omega_r^\top(q-k)\big)\right]^2\right\}.
+$$
+
+We square the cosine average to obtain nonnegative scores, then normalize over keys. For this squared construction, the standard baseline uses $\omega\sim\mathcal N(0,I/(2\sqrt d))$. Its population expectation recovers the exponential dot-product score. With a finite number of frequencies, it is an approximation to softmax, not exact softmax.
+
+## Policy
+
+The policy (a flow matching model) generates all 128 frequencies (vectors) of dimension 32 together (so a 128 x 32 matrix). Note that we don't query the model 128 times (in which case the model represents the frequency distribution), which allows the policy to hold control of both the distribution of individual frequencies and how they are arranged together in a finite sample. 
+
+
+## Reinforcement Learning
+
+We use reinforcement learning to train this policy to learn "better" kernels. Formally, we define the following reward model.  
+
+The policy generates some kernel $k$ (which, in reality, is a set of vectors). This kernel $k$ is then used inside a transformer model $m$ that learns a task $t$. Then, the reward for this specific tuple paramers is  $R(k, m, t) = -steps$. Where steps is the number of steps it takes for the transformer to achieve 100% validation accuracy on task $t$. For this project, the task $t$ is a fixed associative recall problem: show eight key–value pairs, then ask for the value of a queried key. Each model $m$ is a four-layer Transformer with four heads and width 128 with appropriately<sup id="initialization-ref"><a href="#initialization-note">1</a></sup> randomized weights. Formally, what we want to maximize is the following expected reward: 
+
+$$
+J(\theta) = \mathbb{E}_{\substack{x\sim\pi_\theta\\ m\sim p_{\mathrm{init}}}}\!\left[R(x,m,t)\right],
+\qquad t \text{ fixed}.
+$$
+
+Here, $x$ is the kernel sampled from the policy $\pi_\theta$, and $p_{\mathrm{init}}$ is the distribution of initial Transformer models.
+
+### GRPO with Reward Estimate
+
+Currently, the flow policy is trained with GRPO-style optimization using Monte Carlo rewards and a leave-one-out baseline. There is no learned critic.
+
+The following is repeated:
+
+1. **Sample kernels.** Generate $X$ frequency matrices $W_i$ and record their stochastic flow trajectories.
+2. **Evaluate rewards.** Train a fresh child Transformer for each candidate on each of the same $Y$ seeds, yielding rewards $r(W_i,s_j)$.
+3. **Estimate advantages.** Average rewards across seeds, subtract the leave-one-out baseline, and standardize across the batch:
+
+   $$
+   A_i=\bar r_i-\frac{1}{X-1}\sum_{k\ne i}\bar r_k,
+   \qquad
+   \bar r_i=\frac1Y\sum_{j=1}^{Y}r(W_i,s_j).
+   $$
+
+   $$
+   \hat A_i=\frac{A_i-\operatorname{mean}(A)}{\operatorname{std}(A)+\epsilon}.
+   $$
+
+4. **Update the policy.** Replay the trajectories and maximize the clipped [PPO](https://arxiv.org/abs/1707.06347) surrogate, averaging over candidates and flow steps $\ell$ (see also [Flow-GRPO](https://arxiv.org/abs/2505.05470)):
+
+   $$
+   L_{\mathrm{clip}}(\theta)=
+   \mathbb{E}_{i,\ell}\!\left[
+   \min\!\left(\rho_{i,\ell}(\theta)\hat A_i,\;
+   \operatorname{clip}\!\left(\rho_{i,\ell}(\theta),1-\epsilon_{\mathrm{clip}},1+\epsilon_{\mathrm{clip}}\right)\hat A_i\right)
+   \right].
+   $$
+
+   Here $\rho_{i,\ell}(\theta)$ compares the current and sampling policies' likelihoods for the recorded transition. An optional KL penalty keeps the policy near its reference.
+5. **Resample.** Collect new trajectories from the updated policy for the next iteration.
+
+This is online, on-policy optimization: each iteration collects evaluations from the current policy. Seed scheduling reuses the task conditions for several iterations, but the candidate kernels are freshly sampled.
+
+One implementation detail: likelihoods are averaged over frequency-matrix entries, so the clipping ratio is a tempered likelihood ratio rather than the full joint-density ratio (refer to Flow GRPO).
+
+## Results
+
+The policy trained with the method above achieved fewer mean training steps than the standard RBF baseline, which approximates softmax attention.
+
+<table className="results-table">
+  <thead>
+    <tr><th>Metric</th><th>Result</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Standard RBF</td><td>2,860.2</td></tr>
+    <tr><td>Learned policy</td><td><strong>2,563.3</strong></td></tr>
+    <tr><td>Reduction in mean steps</td><td>296.9</td></tr>
+    <tr><td>Percentage reduction</td><td>10.4%</td></tr>
+  </tbody>
+</table>
+
+This is a reduction of **296.9 steps (10.4%)**, with a paired **p-value of 0.0043** across four held-out training seeds.
+
+
+## What did the policy learn?
+
+Interestingly, the distribution that the policy seemed to approximate the following gaussian: 
+
+$$
+\omega\approx\mathcal N(-0.1013\,\mathbf1,\;0.3221^2 I_{32}).
+$$
+
+The standard RBF baseline uses zero-mean frequencies with standard deviation approximately 0.2973. The policy mainly shifts the mean and changes the scale, with modest differences across coordinates.
+
+*The coordinates look approximately Gaussian. Normality checks did not establish a departure from Gaussianity.*
+
+A shifted Gaussian already changes the stationary kernel factor substantially. Let $\delta=q-k$. If the generated frequencies have marginal distribution $\omega\sim\mathcal N(\mu,\Sigma)$, then at the population level
+
+$$
+g(\delta)=\mathbb E_\omega\!\left[\cos(\omega^\top\delta)\right]
+=e^{-\frac12\delta^\top\Sigma\delta}\cos(\mu^\top\delta).
+$$
+
+Our construction squares this expectation:
+
+$$
+g(\delta)^2
+=e^{-\delta^\top\Sigma\delta}\cos^2(\mu^\top\delta)
+=\frac12e^{-\delta^\top\Sigma\delta}\left[1+\cos(2\mu^\top\delta)\right].
+$$
+
+Squaring removes the sign of the cosine, but its oscillation remains. Thus a shifted Gaussian distribution of generated frequencies produces a stationary factor different from a centered RBF, even without non-Gaussian frequencies.
+
+The distribution above describes the frequencies sampled **before squaring**. The effective spectral distribution of the squared stationary factor is the symmetric Gaussian mixture
+
+$$
+\frac12\mathcal N(0,2\Sigma)
++\frac14\mathcal N(2\mu,2\Sigma)
++\frac14\mathcal N(-2\mu,2\Sigma).
+$$
+
+Taking the cosine symmetrizes the shifted Gaussian, and squaring corresponds to convolving that symmetric spectral distribution with itself. When $\mu=0$, the mixture becomes a single Gaussian, recovering an RBF. But having a non-zero mean adds the following: 
+
+The implementation uses a finite average before squaring. Assuming each generated frequency has the same marginal distribution, its expectation is
+
+$$
+\mathbb E\!\left[\left(\frac1R\sum_{r=1}^{R}\cos(\omega_r^\top\delta)\right)^2\right]
+=g(\delta)^2+\operatorname{Var}\!\left(\frac1R\sum_{r=1}^{R}\cos(\omega_r^\top\delta)\right).
+$$
+
+To see whether the learned kernel performs better than a gaussian kernel with mean 0 and different variance, I compared this policy with a saved full-covariance Gaussian fitted to a different policy that seemed to have optimized over the variance of the spectral density with near 0 mean. The flow saved **73.4 steps**, but **p = 0.163**, with a 95% interval of **[−53.5, 200.4]**, so this comparison is inconclusive. But this opens up another question: 
+
+## What next?
+
+It's nice to understand that it is possible to achieve a decent speed-up during training using a specialized kernel. However, I think the more important question is to ask why these kernels do better. Do these kernels stablize the gradients better during early training? Is the gradient simply over-fitting to the task in this case? 
+
+---
+
+<span id="initialization-note">**1. Weight initialization.**</span> Each child Transformer starts from scratch:
+
+- Linear weights (QKV, attention output, MLP, and output head) use a Xavier-style truncated normal with $\sigma=\sqrt{2/(\text{fan-in}+\text{fan-out})}$, truncated to $[-3\sigma,3\sigma]$.
+- Token and positional embeddings use a standard normal truncated to $[-3,3]$.
+- Linear biases use PyTorch's default uniform initialization, $\mathcal{U}(-1/\sqrt{\text{fan-in}},1/\sqrt{\text{fan-in}})$; they are not zeroed.
+- RMSNorm scales are initialized to ones.
+
+Before construction, the child calls `torch.manual_seed(task.seed)`. Candidates evaluated on the same seed therefore receive identical initial Transformer weights, making the kernel comparison fair. The flow matching checkpoint supplies the frequency generator, not pretrained Transformer weights. [Back](#initialization-ref)
+
+
